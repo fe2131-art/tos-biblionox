@@ -1,0 +1,129 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Biblionox: a self-hosted home library for ebooks, audiobooks,
+    # comics, manga, podcasts, magazines and physical books, with a
+    # browser reader and player, e-reader sync (Kobo, KOReader, OPDS),
+    # a reading journal, shelves, loans and a kids mode. Packaged
+    # unmodified from the official cephyrixzyth/biblionox Docker Hub
+    # image, version-pinned to the 0.1.0 tag for amd64 and arm64
+    # (Hub tag 0.1.0, pushed 2026-12-16, manifest digest
+    # sha256:b97d42bcc6641796070278e7289f480fc56b5134f46253d56174217789d654c8,
+    # amd64 328,668,353 B / arm64 321,708,846 B, per pool 20261217bd
+    # §1-2), not latest. Biblionox is AGPL-3.0 licensed (see
+    # upstream-LICENSE.txt). One container, one published port: only
+    # the web UI and API (3333 inside the container) are published,
+    # at <NAS>:19496. No external database: the library, accounts and
+    # settings live in the built-in SQLite database
+    # (/data/biblionox.db). PostgreSQL, MySQL, MariaDB and SQL Server
+    # are optional upstream alternatives and are NOT configured here.
+    # Alpha release: the upstream README says "expect rough edges,
+    # and back up before you upgrade".
+    image: docker.io/cephyrixzyth/biblionox:0.1.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      - TZ=${TZ:-Asia/Tokyo}
+      # PORT, DB_DIALECT and DB_STORAGE are the image's own defaults
+      # (Dockerfile ENV), set explicitly so the layout below is not a
+      # silent default. DB_DIALECT=sqlite keeps the built-in SQLite
+      # database; no DB_HOST/DB_PORT/DB_USER/DB_PASSWORD is set.
+      - PORT=3333
+      - DB_DIALECT=sqlite
+      - DB_STORAGE=/data/biblionox.db
+      # PUBLIC_URL is deliberately unset: the docs say it defaults to
+      # the address of the request, and the NAS address is not known
+      # at packaging time. E-reader, OPDS and email links are built
+      # from it, so an admin behind a reverse proxy should set it.
+      # SECRETS_KEY is deliberately NOT set here: the wrapper below
+      # generates it once and persists it in the data folder (see the
+      # entrypoint). The upstream compose example's literal placeholder
+      # secret is never used.
+      # STORE_IMPORT, SMTP_URL, TTS_URL, TRANSLATE_URL,
+      # DICTIONARY_ONLINE, ALIGNER_URL and the tracker/OIDC settings
+      # are deliberately unset: every one of them is off by default
+      # upstream and is only contacted when an admin configures it.
+      # DISCOVERY and PUSH_NOTIFICATIONS are left at their upstream
+      # defaults (on); see the api_disclosure for what they contact.
+    # The TOS app data folder holds everything that must persist: the
+    # SQLite database (/data/biblionox.db), settings, covers
+    # (/data/covers) and cache, plus the generated SECRETS_KEY
+    # (/data/.secrets_key, mode 600). Back this folder up before
+    # upgrading (upstream README: "back up before you upgrade").
+    # The book folders are appdata folders too: add them as libraries
+    # under Admin using the container paths /books, /audiobooks and
+    # /inbox. Nothing is moved or renamed unless you file inbox
+    # files yourself; metadata write-back into book files is off
+    # unless an admin turns it on for a library. Privacy: anyone who
+    # can read the app data folder can read the library, accounts and
+    # reading history; protect and back it up. Deleting the app data
+    # folder deletes the whole library database (the book files
+    # themselves stay, in their folders).
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+      - /Volume1/DockerAppData/__APP_ID__/books:/books
+      - /Volume1/DockerAppData/__APP_ID__/audiobooks:/audiobooks
+      - /Volume1/DockerAppData/__APP_ID__/inbox:/inbox
+    # Web UI and API only (3333 inside the container) at
+    # http://<NAS>:19496/. This is the only published port. There is
+    # no preset password and no account is packaged: the first visit
+    # asks for the username and password of the first admin. Single
+    # sign-on and two-step sign-in are optional and off unless an
+    # admin configures them. The connection is plain HTTP, so use
+    # port 19496 on a trusted LAN only.
+    ports:
+      - "19496:3333"
+    # user: "1000:1000" is DELIBERATE (V1 remediation). The image
+    # declares USER node and the install docs say "The container
+    # runs as user 1000"; the Dockerfile chowns /data, /app/plugins
+    # and /books to node:node. This matches the image's own user, so
+    # no entrypoint bypass is needed: the wrapper below only
+    # persists the secrets key and then execs the stock command
+    # unchanged. This non-root user is disclosed in the .lang in all
+    # 26 languages and in the submission Remarks. uid 1000 is the
+    # image's own user (install.md: "The container runs as user 1000").
+    user: "1000:1000"
+    # First-start wrapper. SECRETS_KEY encrypts download-client,
+    # indexer and store passwords, the single sign-on client secret
+    # and two-step sign-in keys (docs/configuration.md). Upstream
+    # keeps a key in the database when SECRETS_KEY is unset, so the
+    # app would start without it — but the generated key is stronger
+    # and survives database restores only if kept outside the
+    # database backups, so this wrapper generates one random key
+    # once into /data/.secrets_key (mode 600, never overwritten, so
+    # encrypted passwords keep working across restarts and
+    # upgrades) and exports it. Changing it later would mean signing
+    # in to those services again, so it is never regenerated.
+    # HOME is set to /tmp so the Node runtime has a writable home
+    # directory as uid 1000. All $$ in this block are deliberate:
+    # TOS renders $$ as $ (shell variables), so a bare $ here would
+    # be emptied by the installer.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        if [ ! -s /data/.secrets_key ]; then
+          secret=$$(head -c 32 /dev/urandom | base64 | tr -d '\n')
+          printf '%s' "$$secret" > /data/.secrets_key
+          chmod 600 /data/.secrets_key
+        fi
+        export SECRETS_KEY="$$(cat /data/.secrets_key)"
+        export HOME=/tmp
+        exec node server/dist/index.js
+    # Healthcheck: restates the image's own HEALTHCHECK (Dockerfile).
+    # GET /healthz is unauthenticated and answers 200 when the
+    # server is up. node is the image's own runtime, so no extra
+    # tool is needed.
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3333/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+x-app-meta:
+  web:
+    port: 19496
+    protocol: http
